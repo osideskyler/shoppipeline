@@ -1,0 +1,92 @@
+# Late-delivery ML pipeline — ETL → train → inference (Supabase Postgres).
+# Trigger from Actions UI, cron, or REST workflow_dispatch (see docs/WEB_APP_PLAN.md).
+name: ML pipeline
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full (ETL+train+infer) or inference-only (download model then infer)"
+        required: true
+        default: "inference-only"
+        type: choice
+        options:
+          - full
+          - inference-only
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ml-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+      PYTHON_VERSION: "3.11"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve mode
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create artifacts directory
+        run: mkdir -p "$ARTIFACTS_DIR"
+
+      - name: Download model (inference-only)
+        if: steps.mode.outputs.mode == 'inference-only'
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: pipeline.yml
+          workflow_conclusion: success
+          name: late-delivery-model
+          path: ${{ env.ARTIFACTS_DIR }}
+          if_no_artifact_found: fail
+          search_artifacts: true
+
+      - name: ETL + train (full)
+        if: steps.mode.outputs.mode == 'full'
+        run: |
+          python jobs/etl_build_warehouse.py
+          python jobs/train_model.py
+
+      - name: Run inference
+        run: python jobs/run_inference.py
+
+      - name: Upload pipeline artifacts
+        if: success() && steps.mode.outputs.mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: late-delivery-model
+          path: |
+            artifacts/late_delivery_model.sav
+            artifacts/model_metadata.json
+            artifacts/metrics.json
+          retention-days: 30
+          if-no-files-found: warn
